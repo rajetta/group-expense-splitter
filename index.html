@@ -496,7 +496,7 @@
         withSuccessHandler(fn) { onSuccess = fn; return api; },
         withFailureHandler(fn) { onFailure = fn; return api; }
       };
-      ['getAppData', 'addParticipant', 'addExpense', 'deleteExpense', 'recordSettlement']
+      ['getAppData', 'addParticipant', 'removeParticipant', 'addExpense', 'deleteExpense', 'recordSettlement']
         .forEach(name => { api[name] = call(name); });
       return api;
     }
@@ -585,6 +585,9 @@
           `<option value="${esc(c)}">${esc(c)}</option>`
         ).join('');
       }
+
+      const names = new Set(appState.participants.map(p => p.name));
+      selectedSplit = new Set([...selectedSplit].filter(n => names.has(n)));
 
       if (!splitInitialized && appState.participants.length) {
         splitInitialized = true;
@@ -701,10 +704,14 @@
         remaining > 0 ? `${remaining} open slot${remaining === 1 ? '' : 's'} remaining.` : 'Group is full (8/8).';
       document.getElementById('addPersonBtn').disabled = remaining <= 0;
 
-      document.getElementById('peopleList').innerHTML = appState.participants.map((p, i) => `
+      document.getElementById('peopleList').innerHTML = appState.participants.map(p => `
         <div class="list-item">
           <div><strong>${esc(p.name)}</strong></div>
-          <div class="sub">Slot ${i + 1}</div>
+          <div style="display:flex;align-items:center;">
+            <span class="sub">Slot ${p.slot + 1}</span>
+            <button class="del-btn" title="Remove" aria-label="Remove ${esc(p.name)}"
+              onclick="removePerson('${esc(escJs(p.name))}', this)">✕</button>
+          </div>
         </div>
       `).join('');
     }
@@ -771,6 +778,22 @@
           showToast(err.message, true);
         })
         .addParticipant(name);
+    }
+
+    function removePerson(name, btn) {
+      if (!confirm(`Remove ${name} from the group?`)) return;
+      btn.disabled = true;
+      backend()
+        .withSuccessHandler(data => {
+          appState = data;
+          renderAll();
+          showToast(name + ' removed');
+        })
+        .withFailureHandler(err => {
+          btn.disabled = false;
+          showToast(err.message, true);
+        })
+        .removeParticipant(name);
     }
 
     function removeExpense(rowNumber) {
