@@ -459,6 +459,22 @@
           <button type="button" class="link-btn" style="margin-top:12px;" onclick="closeFamilyForm()">Cancel</button>
         </form>
       </div>
+
+      <div class="card" id="groupsCard">
+        <h2>Groups</h2>
+        <div class="notice">Groups you have opened on this device. Each has its own people, expenses and passcode.</div>
+        <div id="groupList"></div>
+        <button id="newGroupBtn" type="button" class="link-btn" onclick="toggleGroupForm(true)">+ New group</button>
+        <form id="groupForm" onsubmit="submitGroup(event)" autocomplete="off" style="display:none;margin-top:14px;">
+          <label for="groupName">Group name</label>
+          <input id="groupName" type="text" placeholder="e.g., Summer trip" maxlength="60" required>
+          <label for="groupPasscode">Passcode for this group (at least 8 characters)</label>
+          <input id="groupPasscode" type="text" minlength="8" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+          <button id="saveGroupBtn" type="submit" class="btn-primary">Create Group</button>
+          <button type="button" class="link-btn" style="margin-top:12px;" onclick="toggleGroupForm(false)">Cancel</button>
+        </form>
+        <div id="groupCreated" style="display:none;margin-top:14px;"></div>
+      </div>
     </section>
   </main>
 
@@ -479,19 +495,24 @@
 
   <script>
     const API_URL = 'https://script.google.com/macros/s/AKfycbyARIVkkZVFrLoUuXsD-iPWBM2anrKrhLxsluNnOJFMk81X83FQzqg6dmzkEPPSF4Jys5B-Bw/exec';
-    const PASSCODE_KEY = 'expenseSplitterPasscode';
+    // The group comes from the link (?g=...). No id means the original group.
+    const GROUP_ID = new URLSearchParams(location.search).get('g') || '';
+    const forGroup = (key, id) => id ? key + ':' + id : key;
+    const PASSCODE_KEY = forGroup('expenseSplitterPasscode', GROUP_ID);
+    const GROUPS_KEY = 'expenseSplitterGroups';
     let passcode = localStorage.getItem(PASSCODE_KEY) || '';
     let appState = null;
     let selectedSplit = new Set();
     let splitInitialized = false;
 
     // Expenses not yet confirmed by the sheet. Kept on this device so none are lost.
-    const PENDING_KEY = 'expenseSplitterPending';
+    const PENDING_KEY = forGroup('expenseSplitterPending', GROUP_ID);
     const RETRY_SAFE_MS = 5 * 60 * 60 * 1000; // The server remembers entry ids for 6 hours.
     let pending = loadPending();
     const settleIds = {};
     let apiQueue = Promise.resolve();
     let familyDraft = null;
+    let groupDraft = null;
 
     document.getElementById('expDate').value = localToday();
     if (passcode) {
@@ -540,7 +561,7 @@
         // A plain string body avoids a CORS preflight, which Apps Script cannot answer.
         const res = await fetch(API_URL, {
           method: 'POST',
-          body: JSON.stringify({ passcode, action, args }),
+          body: JSON.stringify({ group: GROUP_ID, passcode, action, args }),
           signal: abort.signal
         });
         result = await res.json();
@@ -563,7 +584,7 @@
         withFailureHandler(fn) { onFailure = fn; return api; }
       };
       ['getAppData', 'addParticipant', 'removeParticipant', 'addExpense', 'deleteExpense', 'recordSettlement',
-        'saveFamily', 'removeFamily']
+        'saveFamily', 'removeFamily', 'createGroup']
         .forEach(name => { api[name] = call(name); });
       return api;
     }
@@ -598,6 +619,7 @@
 
     function showData(data) {
       appState = data;
+      rememberGroup(GROUP_ID, data.title);
       document.getElementById('initialLoader').style.display = 'none';
       if (!document.querySelector('.view.active')) switchTab('add');
       renderAll();
@@ -635,6 +657,7 @@
       renderHistory();
       renderPeople();
       renderFamilies();
+      renderGroups();
     }
 
     function renderExpenseForm() {
@@ -1018,6 +1041,103 @@
           showToast(err.message, true);
         })
         .addParticipant(name);
+    }
+
+    function knownGroups() {
+      try {
+        return JSON.parse(localStorage.getItem(GROUPS_KEY) || '[]');
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function rememberGroup(id, name) {
+      const groups = knownGroups();
+      const known = groups.find(g => g.id === id);
+      if (known) known.name = name;
+      else groups.push({ id, name });
+      try {
+        localStorage.setItem(GROUPS_KEY, JSON.stringify(groups));
+      } catch (e) { /* Storage is full or blocked: the link still works. */ }
+    }
+
+    function groupLink(id) {
+      return location.origin + location.pathname + (id ? '?g=' + encodeURIComponent(id) : '');
+    }
+
+    function renderGroups() {
+      document.getElementById('groupList').innerHTML = knownGroups().map(g => `
+        <div class="list-item">
+          <strong>${esc(g.name)}</strong>
+          ${g.id === GROUP_ID ? '<span class="sub">Open now</span>' : `<a class="link-btn" href="${esc(groupLink(g.id))}">Open</a>`}
+        </div>
+      `).join('');
+      document.getElementById('newGroupBtn').style.display = appState.canCreateGroups ? '' : 'none';
+    }
+
+    function toggleGroupForm(show) {
+      document.getElementById('groupForm').style.display = show ? 'block' : 'none';
+      if (show) document.getElementById('groupCreated').style.display = 'none';
+    }
+
+    function submitGroup(evt) {
+      evt.preventDefault();
+      const name = document.getElementById('groupName').value.trim();
+      const code = document.getElementById('groupPasscode').value;
+      if (!name || code.length < 8) {
+        showToast(name ? 'The passcode needs at least 8 characters' : 'Enter a group name', true);
+        return;
+      }
+      // Trying again with the same details reuses the id, so it cannot make two groups.
+      if (!groupDraft || groupDraft.name !== name || groupDraft.passcode !== code) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        groupDraft = { id: Array.from(bytes, b => (b % 36).toString(36)).join(''), name, passcode: code };
+      }
+
+      const btn = document.getElementById('saveGroupBtn');
+      const done = () => { btn.disabled = false; btn.textContent = 'Create Group'; };
+      btn.disabled = true;
+      btn.textContent = 'Creating...';
+      backend()
+        .withSuccessHandler(group => {
+          done();
+          groupDraft = null;
+          rememberGroup(group.id, group.name);
+          try {
+            localStorage.setItem(forGroup('expenseSplitterPasscode', group.id), code);
+          } catch (e) { /* The new group will just ask for its passcode. */ }
+          document.getElementById('groupForm').reset();
+          toggleGroupForm(false);
+          renderGroups();
+          showGroupCreated(group);
+        })
+        .withFailureHandler(err => {
+          done();
+          showToast(err.message, true);
+        })
+        .createGroup(groupDraft);
+    }
+
+    function showGroupCreated(group) {
+      const el = document.getElementById('groupCreated');
+      const link = groupLink(group.id);
+      el.innerHTML = `
+        <label for="newGroupLink">${esc(group.name)} is ready. Share this link and its passcode:</label>
+        <input id="newGroupLink" type="text" readonly value="${esc(link)}" onclick="this.select()">
+        <button type="button" class="btn-primary" onclick="copyGroupLink()">Copy Link</button>
+      `;
+      el.style.display = 'block';
+    }
+
+    async function copyGroupLink() {
+      const input = document.getElementById('newGroupLink');
+      try {
+        await navigator.clipboard.writeText(input.value);
+        showToast('Link copied');
+      } catch (e) {
+        input.select();
+        showToast('Press and hold the link to copy it', true);
+      }
     }
 
     function removePerson(name, btn) {
