@@ -701,7 +701,7 @@
     function renderPeople() {
       const remaining = appState.maxParticipants - appState.participants.length;
       document.getElementById('slotsNote').textContent =
-        remaining > 0 ? `${remaining} open slot${remaining === 1 ? '' : 's'} remaining.` : 'Group is full (8/8).';
+        remaining > 0 ? `${remaining} open slot${remaining === 1 ? '' : 's'} remaining.` : `Group is full (${appState.maxParticipants}/${appState.maxParticipants}).`;
       document.getElementById('addPersonBtn').disabled = remaining <= 0;
 
       document.getElementById('peopleList').innerHTML = appState.participants.map(p => `
