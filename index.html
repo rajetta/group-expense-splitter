@@ -256,6 +256,14 @@
     .add-person-row input { margin-bottom: 0; flex: 1; }
     .add-person-row button { width: auto; padding: 0 18px; }
 
+    .chip.family { font-weight: 700; border-style: dashed; }
+    .chip.family.selected { border-style: solid; }
+    .list-item.pending { opacity: 0.75; }
+    .list-item.failed { opacity: 1; }
+    .list-item.failed .state { color: var(--red); }
+    .notice { font-size: 13px; color: var(--muted); margin-bottom: 10px; }
+    .notice:empty { display: none; }
+
     .empty {
       text-align: center;
       color: var(--muted);
@@ -403,6 +411,7 @@
     <section id="view-settle" class="view">
       <div class="card">
         <h2>Suggested Settlements</h2>
+        <div id="settleNotice" class="notice"></div>
         <div id="settlementList"></div>
       </div>
 
@@ -433,6 +442,23 @@
         <h2>Group Members</h2>
         <div id="peopleList"></div>
       </div>
+
+      <div class="card">
+        <h2>Families</h2>
+        <div class="notice">A family settles up together, through one person. Expenses are still split per person.</div>
+        <div id="familyList"></div>
+        <button id="newFamilyBtn" type="button" class="link-btn" onclick="editFamily('')">+ New family</button>
+        <form id="familyForm" onsubmit="submitFamily(event)" style="display:none;margin-top:14px;">
+          <label for="familyName">Family name</label>
+          <input id="familyName" type="text" placeholder="e.g., Smith" maxlength="30" required>
+          <label>Members</label>
+          <div id="familyChips" class="chips"></div>
+          <label for="familyPayer">Who pays for them</label>
+          <select id="familyPayer" required></select>
+          <button id="saveFamilyBtn" type="submit" class="btn-primary">Save Family</button>
+          <button type="button" class="link-btn" style="margin-top:12px;" onclick="closeFamilyForm()">Cancel</button>
+        </form>
+      </div>
     </section>
   </main>
 
@@ -459,6 +485,14 @@
     let selectedSplit = new Set();
     let splitInitialized = false;
 
+    // Expenses not yet confirmed by the sheet. Kept on this device so none are lost.
+    const PENDING_KEY = 'expenseSplitterPending';
+    const RETRY_SAFE_MS = 5 * 60 * 60 * 1000; // The server remembers entry ids for 6 hours.
+    let pending = loadPending();
+    const settleIds = {};
+    let apiQueue = Promise.resolve();
+    let familyDraft = null;
+
     document.getElementById('expDate').value = localToday();
     if (passcode) {
       document.body.classList.remove('locked');
@@ -471,17 +505,49 @@
       return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
     }
 
-    async function callApi(action, args) {
+    function newId() {
+      return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+    }
+
+    function loadPending() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]');
+        return saved.map(p => Object.assign(p, { state: 'failed', error: p.error || 'Not confirmed yet.' }));
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function storePending() {
+      try {
+        if (pending.length) localStorage.setItem(PENDING_KEY, JSON.stringify(pending));
+        else localStorage.removeItem(PENDING_KEY);
+      } catch (e) { /* Storage is full or blocked: entries still save, but are not kept on reload. */ }
+    }
+
+    // One request at a time, so an older reply can never replace newer data.
+    function callApi(action, args) {
+      const run = apiQueue.then(() => sendApi(action, args));
+      apiQueue = run.catch(() => {});
+      return run;
+    }
+
+    async function sendApi(action, args) {
       let result;
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 60000);
       try {
         // A plain string body avoids a CORS preflight, which Apps Script cannot answer.
         const res = await fetch(API_URL, {
           method: 'POST',
-          body: JSON.stringify({ passcode, action, args })
+          body: JSON.stringify({ passcode, action, args }),
+          signal: abort.signal
         });
         result = await res.json();
       } catch (e) {
         throw new Error('Could not reach the expense sheet. Sync before trying again.');
+      } finally {
+        clearTimeout(timer);
       }
       if (result.ok) return result.data;
       if (result.code) lockApp();
@@ -496,7 +562,8 @@
         withSuccessHandler(fn) { onSuccess = fn; return api; },
         withFailureHandler(fn) { onFailure = fn; return api; }
       };
-      ['getAppData', 'addParticipant', 'removeParticipant', 'addExpense', 'deleteExpense', 'recordSettlement']
+      ['getAppData', 'addParticipant', 'removeParticipant', 'addExpense', 'deleteExpense', 'recordSettlement',
+        'saveFamily', 'removeFamily']
         .forEach(name => { api[name] = call(name); });
       return api;
     }
@@ -567,6 +634,7 @@
       renderSettlements();
       renderHistory();
       renderPeople();
+      renderFamilies();
     }
 
     function renderExpenseForm() {
@@ -595,7 +663,10 @@
       }
 
       const chipsEl = document.getElementById('splitChips');
-      chipsEl.innerHTML = appState.participants.map(p => {
+      chipsEl.innerHTML = families().map(f => {
+        const active = f.members.every(m => selectedSplit.has(m)) ? 'selected' : '';
+        return `<div class="chip family ${active}" onclick="toggleFamilySplit('${esc(escJs(f.name))}')">${esc(f.name)} (${f.members.length})</div>`;
+      }).join('') + appState.participants.map(p => {
         const active = selectedSplit.has(p.name) ? 'selected' : '';
         return `<div class="chip ${active}" onclick="toggleSplit('${esc(escJs(p.name))}')">${esc(p.name)}</div>`;
       }).join('');
@@ -604,6 +675,17 @@
     function toggleSplit(name) {
       if (selectedSplit.has(name)) selectedSplit.delete(name);
       else selectedSplit.add(name);
+      renderExpenseForm();
+    }
+
+    function families() {
+      return appState.families || [];
+    }
+
+    function toggleFamilySplit(name) {
+      const members = families().find(f => f.name === name).members;
+      const all = members.every(m => selectedSplit.has(m));
+      members.forEach(m => all ? selectedSplit.delete(m) : selectedSplit.add(m));
       renderExpenseForm();
     }
 
@@ -618,12 +700,17 @@
 
     function renderSettlements() {
       const sEl = document.getElementById('settlementList');
+      document.getElementById('settleNotice').textContent = pending.length
+        ? `Not counted yet: ${pending.length} ${pending.length === 1 ? 'expense' : 'expenses'} still being saved. See History.` : '';
+      const familyPaidBy = name => families().find(f => f.payer === name);
+      const party = name => `<strong>${esc(name)}</strong>` +
+        (familyPaidBy(name) ? ` <span class="sub">(${esc(familyPaidBy(name).name)} family)</span>` : '');
       if (!appState.settlements.length) {
         sEl.innerHTML = '<div class="empty">Everyone is all settled up!</div>';
       } else {
         sEl.innerHTML = appState.settlements.map((t, idx) => `
           <div class="settle-row">
-            <div><strong>${esc(t.from)}</strong> pays <strong>${esc(t.to)}</strong></div>
+            <div>${party(t.from)} pays ${party(t.to)}</div>
             <div class="settle-right">
               <span class="settle-amt">${fmtMoney(t.amount)}</span>
               <button id="settle-btn-${idx}" class="settle-btn"
@@ -636,19 +723,28 @@
       }
 
       const bEl = document.getElementById('balanceList');
-      bEl.innerHTML = appState.participants.map(p => {
-        const cls = p.net > 0.01 ? 'pos' : (p.net < -0.01 ? 'neg' : 'zero');
-        const sign = p.net > 0.01 ? '+' : '';
+      const row = (title, sub, net) => {
+        const cls = net > 0.01 ? 'pos' : (net < -0.01 ? 'neg' : 'zero');
+        const sign = net > 0.01 ? '+' : '';
         return `
           <div class="list-item">
             <div>
-              <strong>${esc(p.name)}</strong>
-              <div class="sub">Paid ${fmtMoney(p.paid)} · Share ${fmtMoney(p.share)}</div>
+              <strong>${esc(title)}</strong>
+              <div class="sub">${esc(sub)}</div>
             </div>
-            <span class="badge ${cls}">${sign}${fmtMoney(p.net)}</span>
+            <span class="badge ${cls}">${sign}${fmtMoney(net)}</span>
           </div>
         `;
-      }).join('');
+      };
+      const person = name => appState.participants.find(p => p.name === name);
+      const sum = (names, key) => names.reduce((total, n) => total + person(n)[key], 0);
+      bEl.innerHTML = families().map(f => row(
+        `${f.name} family`,
+        `${f.members.join(', ')} · Paid ${fmtMoney(sum(f.members, 'paid'))} · Share ${fmtMoney(sum(f.members, 'share'))}`,
+        f.net
+      )).concat(appState.participants.filter(p => !p.family).map(p =>
+        row(p.name, `Paid ${fmtMoney(p.paid)} · Share ${fmtMoney(p.share)}`, p.net)
+      )).join('');
     }
 
     function settleTransfer(idx, from, to, amount) {
@@ -660,8 +756,13 @@
         btn.textContent = '...';
       }
 
+      // The same id is reused until it succeeds, so a retry cannot record it twice.
+      const key = JSON.stringify([from, to, amount]);
+      settleIds[key] = settleIds[key] || newId();
+
       backend()
         .withSuccessHandler(data => {
+          delete settleIds[key];
           appState = data;
           renderAll();
           showToast(`Recorded ${from} → ${to}`);
@@ -673,17 +774,31 @@
           }
           showToast(err.message, true);
         })
-        .recordSettlement(from, to, amount);
+        .recordSettlement(from, to, amount, settleIds[key]);
     }
 
     function renderHistory() {
       const el = document.getElementById('expenseList');
-      if (!appState.expenses.length) {
+      if (!appState.expenses.length && !pending.length) {
         el.innerHTML = '<div class="empty">No expenses logged yet.</div>';
         return;
       }
 
-      el.innerHTML = appState.expenses.map(e => `
+      const waiting = pending.slice().reverse().map(({ id, state, error, payload: e }) => `
+        <div class="list-item pending ${state}">
+          <div>
+            <strong>${esc(e.description)}</strong>
+            <div class="sub">${esc(e.date)} · Paid by ${esc(e.paidBy)} · ${esc(e.category)}</div>
+            <div class="sub">Split (${e.splitWith.length}): ${esc(e.splitWith.join(', '))}</div>
+            <div class="sub state">${state === 'failed' ? 'Not saved: ' + esc(error) : 'Saving…'}</div>
+            ${state === 'failed' ? `<button type="button" class="link-btn" onclick="retryPending('${esc(escJs(id))}')">Try again</button>
+            <button type="button" class="del-btn" onclick="dropPending('${esc(escJs(id))}')">Remove</button>` : ''}
+          </div>
+          <strong>${fmtMoney(e.amount)}</strong>
+        </div>
+      `).join('');
+
+      el.innerHTML = waiting + appState.expenses.map(e => `
         <div class="list-item">
           <div>
             <strong>${esc(e.description)}</strong>
@@ -706,7 +821,7 @@
 
       document.getElementById('peopleList').innerHTML = appState.participants.map(p => `
         <div class="list-item">
-          <div><strong>${esc(p.name)}</strong></div>
+          <div><strong>${esc(p.name)}</strong>${p.family ? `<div class="sub">${esc(p.family)} family</div>` : ''}</div>
           <div style="display:flex;align-items:center;">
             <span class="sub">Slot ${p.slot + 1}</span>
             <button class="del-btn" title="Remove" aria-label="Remove ${esc(p.name)}"
@@ -723,35 +838,160 @@
         return;
       }
 
-      const btn = document.getElementById('submitExpBtn');
-      btn.disabled = true;
-      btn.textContent = 'Saving...';
-
       const payload = {
-        description: document.getElementById('expDesc').value,
+        id: newId(),
+        description: document.getElementById('expDesc').value.trim(),
         amount: document.getElementById('expAmount').value,
         date: document.getElementById('expDate').value,
         paidBy: document.getElementById('expPaidBy').value,
         category: document.getElementById('expCategory').value,
         splitWith: Array.from(selectedSplit)
       };
+      if (!payload.description) {
+        showToast('Description is required.', true);
+        return;
+      }
 
+      pending.push({ id: payload.id, createdAt: Date.now(), payload });
+      document.getElementById('expDesc').value = '';
+      document.getElementById('expAmount').value = '';
+      savePending(payload.id);
+      showToast('Saving… you can keep going');
+    }
+
+    function savePending(id) {
+      const item = pending.find(p => p.id === id);
+      item.state = 'saving';
+      item.error = '';
+      storePending();
+      renderPending();
+      callApi('addExpense', [item.payload]).then(data => {
+        pending = pending.filter(p => p.id !== id);
+        storePending();
+        appState = data;
+        renderAll();
+        showToast('Expense saved');
+      }, err => {
+        item.state = 'failed';
+        item.error = err.message;
+        storePending();
+        renderPending();
+        showToast(item.payload.description + ' was not saved. See History.', true);
+      });
+    }
+
+    function renderPending() {
+      renderSettlements();
+      renderHistory();
+    }
+
+    function retryPending(id) {
+      const item = pending.find(p => p.id === id);
+      if (Date.now() - item.createdAt > RETRY_SAFE_MS &&
+          !confirm('This entry is a few hours old. Sync and check History first, in case it was already saved. Save it now?')) return;
+      savePending(id);
+    }
+
+    function dropPending(id) {
+      if (!confirm('Remove this unsaved expense?')) return;
+      pending = pending.filter(p => p.id !== id);
+      storePending();
+      renderPending();
+    }
+
+    function renderFamilies() {
+      const el = document.getElementById('familyList');
+      el.innerHTML = families().map(f => `
+        <div class="list-item">
+          <div>
+            <strong>${esc(f.name)}</strong>
+            <div class="sub">${esc(f.members.join(', '))} · ${esc(f.payer)} pays</div>
+          </div>
+          <div style="display:flex;align-items:center;">
+            <button type="button" class="link-btn" onclick="editFamily('${esc(escJs(f.name))}')">Edit</button>
+            <button type="button" class="del-btn" aria-label="Ungroup ${esc(f.name)}"
+              onclick="ungroupFamily('${esc(escJs(f.name))}', this)">✕</button>
+          </div>
+        </div>
+      `).join('') || '<div class="empty">No families yet.</div>';
+      if (familyDraft) renderFamilyForm();
+    }
+
+    function editFamily(name) {
+      const f = families().find(x => x.name === name);
+      familyDraft = { oldName: name, members: new Set(f ? f.members : []), payer: f ? f.payer : '' };
+      document.getElementById('familyName').value = name;
+      document.getElementById('familyForm').style.display = 'block';
+      renderFamilyForm();
+    }
+
+    function closeFamilyForm() {
+      familyDraft = null;
+      document.getElementById('familyForm').style.display = 'none';
+    }
+
+    function renderFamilyForm() {
+      const choices = appState.participants.filter(p => !p.family || p.family === familyDraft.oldName).map(p => p.name);
+      familyDraft.members = new Set(choices.filter(n => familyDraft.members.has(n)));
+      const members = [...familyDraft.members];
+      if (!familyDraft.members.has(familyDraft.payer)) familyDraft.payer = members[0] || '';
+
+      document.getElementById('familyChips').innerHTML = choices.map(n =>
+        `<div class="chip ${familyDraft.members.has(n) ? 'selected' : ''}" onclick="toggleFamilyMember('${esc(escJs(n))}')">${esc(n)}</div>`
+      ).join('') || '<div class="sub">Everyone is already in a family.</div>';
+      const sel = document.getElementById('familyPayer');
+      sel.innerHTML = members.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+      sel.value = familyDraft.payer;
+      sel.onchange = () => { familyDraft.payer = sel.value; };
+    }
+
+    function toggleFamilyMember(name) {
+      if (familyDraft.members.has(name)) familyDraft.members.delete(name);
+      else familyDraft.members.add(name);
+      renderFamilyForm();
+    }
+
+    function submitFamily(evt) {
+      evt.preventDefault();
+      if (familyDraft.members.size < 2) {
+        showToast('Choose at least two people', true);
+        return;
+      }
+      const name = document.getElementById('familyName').value.trim();
+      const btn = document.getElementById('saveFamilyBtn');
+      const done = () => { btn.disabled = false; btn.textContent = 'Save Family'; };
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
       backend()
         .withSuccessHandler(data => {
+          done();
+          closeFamilyForm();
           appState = data;
-          document.getElementById('expDesc').value = '';
-          document.getElementById('expAmount').value = '';
-          btn.disabled = false;
-          btn.textContent = 'Add Expense';
           renderAll();
-          showToast('Expense added!');
+          showToast(name + ' family saved');
+        })
+        .withFailureHandler(err => {
+          done();
+          showToast(err.message, true);
+        })
+        .saveFamily({ oldName: familyDraft.oldName, name, members: [...familyDraft.members], payer: familyDraft.payer });
+    }
+
+    function ungroupFamily(name, btn) {
+      if (!confirm(`Ungroup the ${name} family? Its members stay in the group and settle separately again.`)) return;
+      btn.disabled = true;
+      backend()
+        .withSuccessHandler(data => {
+          closeFamilyForm();
+          appState = data;
+          renderAll();
+          showToast(name + ' family ungrouped');
         })
         .withFailureHandler(err => {
           btn.disabled = false;
-          btn.textContent = 'Add Expense';
           showToast(err.message, true);
         })
-        .addExpense(payload);
+        .removeFamily(name);
     }
 
     function submitPerson() {
